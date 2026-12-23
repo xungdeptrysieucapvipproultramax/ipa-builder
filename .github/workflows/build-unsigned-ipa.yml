@@ -43,8 +43,7 @@ permissions:
 
 jobs:
   build-ipa:
-    # macos-latest/macos-15 use ARM64; use Intel to avoid ARM64 queue shortages.
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 45
 
     steps:
