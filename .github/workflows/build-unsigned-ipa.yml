@@ -55,6 +55,8 @@ jobs:
   build-ipa:
     runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 45
+    outputs:
+      relay_name: ${{ steps.relay.outputs.filename }}
 
     steps:
       - name: Runner and Xcode diagnostics
@@ -213,23 +215,71 @@ jobs:
           echo "ipa=$OUT/${SAFE_NAME}.ipa" >> "$GITHUB_OUTPUT"
 
       - name: Upload IPA artifact
-        uses: actions/upload-artifact@v4
+        id: upload
+        continue-on-error: true
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: ipa-${{ inputs.correlation_id }}
           path: ${{ steps.package.outputs.ipa }}
           if-no-files-found: error
+          compression-level: 0
           retention-days: 7
+
+      - name: Transfer IPA to Linux if the artifact service failed on macOS
+        if: steps.upload.outcome == 'failure'
+        id: relay
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          IPA: ${{ steps.package.outputs.ipa }}
+        run: |
+          set -euo pipefail
+          TAG="$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq 'select(.draft) | .tag_name')"
+          [[ "$TAG" == ipa-input-* ]]
+          FILE="relay-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.ipa"
+          ln "$IPA" "$FILE"
+          gh release upload "$TAG" "$FILE" --repo "$GITHUB_REPOSITORY"
+          echo "filename=$(basename "$IPA")" >> "$GITHUB_OUTPUT"
 
   # Cleanup runs on Linux, even if the macOS build job cannot acquire a runner.
   cleanup-temporary-release:
     if: ${{ always() }}
     needs: [build-ipa]
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      - name: Retrieve IPA from the temporary draft
+        if: needs.build-ipa.outputs.relay_name != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          IPA_NAME: ${{ needs.build-ipa.outputs.relay_name }}
+        run: |
+          set -euo pipefail
+          [[ "$IPA_NAME" == *.ipa && "$IPA_NAME" != */* ]]
+          FILE="relay-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.ipa"
+          ASSET_ID="$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
+            | jq -er --arg file "$FILE" '.assets[] | select(.name == $file) | .id')"
+          mkdir -p ipa-output
+          gh api -H "Accept: application/octet-stream" \
+            "repos/$GITHUB_REPOSITORY/releases/assets/$ASSET_ID" > "ipa-output/$IPA_NAME"
+          unzip -tq "ipa-output/$IPA_NAME"
+
+      - name: Retry IPA artifact upload on Linux
+        if: needs.build-ipa.outputs.relay_name != ''
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ipa-${{ inputs.correlation_id }}
+          path: ipa-output/*.ipa
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 7
+
       - name: Delete temporary input release
+        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ inputs.release_id }}
